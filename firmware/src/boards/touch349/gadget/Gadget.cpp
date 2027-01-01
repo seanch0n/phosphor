@@ -10,6 +10,8 @@
 #include "../../../core/net.h"
 #include "../../../core/state.h"
 #include "../../../core/UpdateCheck.h"
+#include "Car.h"
+#include "Ball.h"
 #include "Fireplace.h"
 #include "Fishtank.h"
 #include "Forecast.h"
@@ -46,6 +48,8 @@ struct PageInfo {
 };
 static const PageInfo PAGES[] = {
   { Mode::Clock, "clock", "CLOCK", "SAAT", false },
+  { Mode::Car, "car", "CAR", "ARABA", true },
+  { Mode::Ball, "ball", "BALL DROP", "YILBAŞI", true },
   { Mode::Radio, "radio", "RADIO", "RADYO", true },
   { Mode::Weather, "weather", "WEATHER", "HAVA DURUMU", true },
   { Mode::Timer, "timer", "TIMER", "SAYAÇ", true },
@@ -1195,6 +1199,59 @@ static void moveTick(const DateTime &now)
   state.dirty = true;
 }
 
+// The car page pulls the screen over from any page while an alert is up, and gives it back 3 s after it clears.
+// Swiping away dismisses it: it doesn't pull the screen back until that alert has cleared (for parking: both sides
+// clear, or the bumper quiet for 2 s) and a new one comes.
+static Mode car_prev = Mode::Clock;
+static bool car_took = false, car_dismissed = false;
+static uint32_t car_alert_ms = 0;
+
+static void carTick()
+{
+  if (Car_Tick()) {
+    car_alert_ms = millis();
+    if (car_took && state.mode != Mode::Car) car_took = false, car_dismissed = true;  // the user moved on
+    if (state.mode != Mode::Car && !ringing && !car_dismissed) {
+      car_prev = state.mode;
+      car_took = true;
+      state.mode = Mode::Car;
+      state.mode_until_ms = 0;
+      state.dirty = true;
+    }
+  } else {
+    car_dismissed = false;
+    if (car_took && millis() - car_alert_ms > 3000) {
+      car_took = false;
+      if (state.mode == Mode::Car) {
+        state.mode = car_prev;
+        state.dirty = true;
+      }
+    }
+  }
+}
+
+// The ball page takes the screen once, 70 s before midnight ET; swipe away and it stays away. Night dimming is lifted
+// for the show (from the takeover to 2 min after midnight) and put back after.
+static bool ball_took = false;
+
+static void ballTick()
+{
+  static bool bright = false;
+  if (!Ball_Wants()) {
+    ball_took = false;
+    if (bright) bright = false, applyDim();
+    return;
+  }
+  if (!ball_took && state.mode != Mode::Ball && !ringing && !car_took) {
+    board().setDisplayOn(true);
+    state.mode = Mode::Ball;
+    state.mode_until_ms = 0;
+    state.dirty = true;
+  }
+  ball_took = true;
+  if (!bright && state.mode == Mode::Ball && (night_in || saving)) bright = true, board().setDim(-1);
+}
+
 void Gadget_Tick(const DateTime &now)
 {
   settings::tick();
@@ -1227,8 +1284,10 @@ void Gadget_Tick(const DateTime &now)
       Radio_Beep(1046, 140, 3, 90);
     }
   }
+  carTick();
+  ballTick();
   for (int i = 0; i < PAGE_COUNT; i++) {  // the page on screen was just hidden (web settings): back to the clock
-    if (PAGES[i].mode == state.mode && !pageInRing(i) && !ringing) {
+    if (PAGES[i].mode == state.mode && !pageInRing(i) && !ringing && !car_took && !(ball_took && state.mode == Mode::Ball)) {
       state.mode = Mode::Clock;
       state.dirty = true;
     }
@@ -1245,7 +1304,7 @@ bool Gadget_Draws(Mode m)
   return m == Mode::Clock || m == Mode::Radio || m == Mode::Weather || m == Mode::Aquarium || m == Mode::Snow || m == Mode::Timer ||
          m == Mode::Fire || m == Mode::Sea || m == Mode::Study || m == Mode::Wave || m == Mode::Lava ||
          m == Mode::Hourglass || m == Mode::Settings || m == Mode::Tools || m == Mode::Play || m == Mode::App ||
-         m == Mode::Move;
+         m == Mode::Move || m == Mode::Car || m == Mode::Ball;
 }
 
 void Gadget_Render(const DateTime &now)
@@ -1269,6 +1328,8 @@ void Gadget_Render(const DateTime &now)
     case Mode::Move: Move_Draw(hhmm(now).c_str()); break;
     case Mode::Wave: Wave_Draw(hhmm(now).c_str()); break;
     case Mode::Lava: Lava_Draw(""); break;
+    case Mode::Car: Car_Draw(now); break;
+    case Mode::Ball: Ball_Draw(); break;
     case Mode::Hourglass: Hourglass_Draw(""); break;
     case Mode::Settings: SettingsUi_Draw(); break;
     case Mode::Tools:
@@ -1324,6 +1385,8 @@ static uint32_t frameMsBase(Mode m)
     case Mode::Timer: return phase == Phase::Running || phase == Phase::Done ? 60 : 400;
     case Mode::Settings: return SettingsUi_Busy() ? 150 : 1000;
     case Mode::App: return Apps_FrameMs();
+    case Mode::Car: return Car_FrameMs();
+    case Mode::Ball: return Ball_FrameMs();
     default: return 0;
   }
 }
@@ -1541,6 +1604,8 @@ void Gadget_Gesture(Gesture g, int x, int y)
         case Mode::Move: Move_Tap(); break;
         case Mode::Wave: Wave_Tap(x); break;
         case Mode::Lava: Lava_Tap(); break;
+        case Mode::Car: Car_Tap(x, y); break;
+        case Mode::Ball: Ball_Tap(x, y); break;
         case Mode::Hourglass: Hourglass_Tap(); break;
         case Mode::Timer: tapTimer(x, y); break;
         case Mode::Settings: SettingsUi_Tap(x, y); break;
@@ -1559,6 +1624,8 @@ void Gadget_Gesture(Gesture g, int x, int y)
 
 String Gadget_Command(const String &name, const String &arg)
 {
+  if (name == "car") return Car_Command(arg);
+  if (name == "ball") return Ball_Command(arg);
   if (name == "hints") {  // "reset": every first-visit hint shows again
     if (arg == "reset") {
       hints_seen = 0;
